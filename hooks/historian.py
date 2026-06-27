@@ -17,12 +17,14 @@ import time
 import xml.sax.saxutils as saxutils
 from typing import Any
 
+from astrbot.api import logger
+
+from ..storage.database import MagicContextDB
 from ._historian_prompts import (
     COMPARTMENT_AGENT_SYSTEM_PROMPT,
     HISTORIAN_EDITOR_SYSTEM_PROMPT,
     build_historian_editor_prompt,
 )
-from ..storage.database import MagicContextDB
 
 
 def escape_xml_attr(value: str) -> str:
@@ -89,6 +91,20 @@ def _get_tool_calls(msg: dict[str, Any] | Any):
     if isinstance(msg, dict):
         return msg.get("tool_calls")
     return getattr(msg, "tool_calls", None)
+
+
+def _extract_tool_call_id(tool_call: Any) -> str:
+    """Extract the id from a tool_call entry (dict or object)."""
+    if isinstance(tool_call, dict):
+        return str(tool_call.get("id", "") or "")
+    return str(getattr(tool_call, "id", "") or "")
+
+
+def _extract_tool_result_id(msg: Any) -> str:
+    """Extract the tool_call_id that a role=tool message is replying to."""
+    if isinstance(msg, dict):
+        return str(msg.get("tool_call_id", "") or "")
+    return str(getattr(msg, "tool_call_id", "") or "")
 
 
 def _get_msg_id(msg: dict[str, Any] | Any) -> str:
@@ -182,8 +198,9 @@ class HistorianAgent:
             "historian_chunk_tokens": 4000,
             "historian_timeout_ms": 30000,
             "historian_min_messages": 20,
-            "historian_keep_recent": 5,
+            "historian_keep_recent": 3,
             "historian_two_pass": False,
+            "historian_fallback_enabled": False,
         }
         if config:
             self.config.update(config)
@@ -216,8 +233,26 @@ class HistorianAgent:
                 offset = last_end + 1
 
             protected_tail_start = self._get_protected_tail_start(raw_messages)
+            logger.info(
+                "[MagicContext] Historian start: session=%s messages=%s prior_compartments=%s offset=%s protected_tail_start=%s keep_recent=%s",
+                session_id,
+                len(raw_messages),
+                len(prior_compartments),
+                offset,
+                protected_tail_start,
+                self.config.get("historian_keep_recent", 3),
+            )
             if protected_tail_start <= offset:
-                await self.db.update_session_meta(session_id, compartment_in_progress=0)
+                reason = (
+                    "no summarizable range: "
+                    f"protected_tail_start={protected_tail_start} <= offset={offset}"
+                )
+                logger.warning("[MagicContext] Historian skipped: %s", reason)
+                await self.db.update_session_meta(
+                    session_id,
+                    compartment_in_progress=0,
+                    historian_last_error=reason,
+                )
                 return None
 
             existing_state_xml = self._build_existing_state_xml(
@@ -229,6 +264,26 @@ class HistorianAgent:
             )
             chunk_text = chunk_result["text"]
             chunk_meta = chunk_result["meta"]
+            logger.info(
+                "[MagicContext] Historian chunk: session=%s chars=%s lines=%s est_tokens=%s tool_only_ranges=%s",
+                session_id,
+                len(chunk_text),
+                len(chunk_meta.get("lines", [])),
+                chunk_meta.get("total_tokens", 0),
+                len(chunk_meta.get("tool_only_ranges", [])),
+            )
+            if not chunk_text.strip():
+                reason = (
+                    "no formatted chunk text for range "
+                    f"{offset}-{protected_tail_start - 1}"
+                )
+                logger.warning("[MagicContext] Historian skipped: %s", reason)
+                await self.db.update_session_meta(
+                    session_id,
+                    compartment_in_progress=0,
+                    historian_last_error=reason,
+                )
+                return None
 
             system_prompt = self._build_agent_prompt(
                 existing_state_xml, chunk_text, offset, protected_tail_start
@@ -240,6 +295,9 @@ class HistorianAgent:
             )
 
             if raw_output is None:
+                logger.warning(
+                    "[MagicContext] Historian failed: validated pass returned no output"
+                )
                 return None
 
             if self.config.get("historian_two_pass"):
@@ -248,6 +306,9 @@ class HistorianAgent:
             compartments, facts, meta = self._parse_historian_output(raw_output)
 
             if not compartments:
+                logger.warning(
+                    "[MagicContext] Historian failed: parsed no compartments"
+                )
                 await self.db.update_session_meta(
                     session_id,
                     compartment_in_progress=0,
@@ -271,9 +332,16 @@ class HistorianAgent:
             )
 
             completed = True
+            logger.info(
+                "[MagicContext] Historian completed: session=%s compartments=%s facts=%s",
+                session_id,
+                len(mapped),
+                len(facts),
+            )
             return {"compartments": mapped, "facts": facts, "meta": meta}
 
         except Exception as e:
+            logger.exception("[MagicContext] Historian exception: %s", e)
             try:
                 await self.db.update_session_meta(
                     session_id,
@@ -296,26 +364,76 @@ class HistorianAgent:
     def _get_protected_tail_start(self, raw_messages: list) -> int:
         """Find the start of the protected tail using meaningful user text filtering.
 
-        Skips user messages that are pure system notifications (e.g., background
-        task completions, nudges) to count only substantive user turns.
+        Protected tail extends backward from the end to cover:
+        - The last ``historian_keep_recent`` substantive user messages (skips
+          system notifications and empty user payloads).
+        - Any tool_call / tool_result chain triggered by those user turns, so
+          a producer assistant's ``tool_calls`` and its matching ``role=tool``
+          results never get split across the boundary. Splitting a tool chain
+          leaves a dangling ``tool_call_id`` reference that some providers
+          reject.
         """
-        keep_recent = self.config.get("historian_keep_recent", 5)
-        user_indices = []
+        keep_recent = self.config.get("historian_keep_recent", 3)
+        if keep_recent <= 0:
+            # Force mode: no protected tail, everything is summarizable.
+            # Return len(messages) so the protected range is empty
+            # (protected_tail_start == len means no messages are protected).
+            return len(raw_messages)
+        user_indices: list[int] = []
         for i, msg in enumerate(raw_messages):
-            role = _get_role(msg)
-            if role != "user":
+            if _get_role(msg) != "user":
                 continue
             content = _get_content(msg)
             text = _extract_text_content(content)
             if not text.strip():
                 continue
-            # Filter out pure system notifications
             if self._is_system_notification(text):
                 continue
             user_indices.append(i)
         if len(user_indices) < keep_recent:
             return 0
-        return user_indices[-keep_recent]
+        boundary = user_indices[-keep_recent]
+
+        # Collect tool_call_ids emitted by assistant messages inside the
+        # protected tail. These are the calls whose results live in the tail.
+        protected_call_ids: set[str] = set()
+        for i in range(boundary, len(raw_messages)):
+            msg = raw_messages[i]
+            if _get_role(msg) != "assistant":
+                continue
+            for tc in (_get_tool_calls(msg) or []):
+                call_id = _extract_tool_call_id(tc)
+                if call_id:
+                    protected_call_ids.add(call_id)
+
+        # Also collect tool_call_ids referenced by role=tool messages in the
+        # protected tail (covers tool results whose producer is outside).
+        for i in range(boundary, len(raw_messages)):
+            msg = raw_messages[i]
+            if _get_role(msg) != "tool":
+                continue
+            tool_call_id = _extract_tool_result_id(msg)
+            if tool_call_id:
+                protected_call_ids.add(tool_call_id)
+
+        if not protected_call_ids:
+            return boundary
+
+        # Walk backward from boundary-1 to 0; any assistant message whose
+        # tool_calls emit a protected id must itself be in the protected tail.
+        producer_indices: list[int] = []
+        for i in range(boundary - 1, -1, -1):
+            msg = raw_messages[i]
+            if _get_role(msg) != "assistant":
+                continue
+            calls = _get_tool_calls(msg) or []
+            for tc in calls:
+                if _extract_tool_call_id(tc) in protected_call_ids:
+                    producer_indices.append(i)
+                    break
+        if producer_indices:
+            boundary = min(producer_indices)
+        return boundary
 
     def _is_system_notification(self, text: str) -> bool:
         """Check if a user message is a pure system notification, not a substantive turn."""
@@ -568,8 +686,6 @@ class HistorianAgent:
         )
         return "\n".join(
             [
-                COMPARTMENT_AGENT_SYSTEM_PROMPT,
-                "",
                 "Existing state (read-only context for continuity and fact normalization -- do NOT re-emit these compartments):",
                 state_block,
                 "",
@@ -586,13 +702,15 @@ class HistorianAgent:
                 "- Drop any session fact already covered by a project memory in the existing state.",
                 "- Do not preserve prior narrative wording verbatim; if a fact is already canonical and still correct, keep or lightly normalize it.",
                 "- Drop obsolete or task-local facts.",
+                "",
+                COMPARTMENT_AGENT_SYSTEM_PROMPT,
             ]
         )
 
     async def _run_editor_pass(self, draft: str) -> str:
         try:
             editor_prompt = build_historian_editor_prompt(draft)
-            full_prompt = HISTORIAN_EDITOR_SYSTEM_PROMPT + "\n\n" + editor_prompt
+            full_prompt = editor_prompt + "\n\n" + HISTORIAN_EDITOR_SYSTEM_PROMPT
             result = await self._call_llm_with_timeout(full_prompt)
             return result if result.strip() else draft
         except Exception:
@@ -615,6 +733,11 @@ class HistorianAgent:
                 raw_output = await self._call_llm_with_timeout(system_prompt)
             except Exception as e:
                 last_error = str(e)
+                logger.warning(
+                    "[MagicContext] Historian LLM attempt %s failed: %s",
+                    attempt + 1,
+                    last_error,
+                )
                 if self._is_transient_error(e):
                     # Exponential backoff: 1s, 2s
                     wait_s = 2**attempt
@@ -628,22 +751,50 @@ class HistorianAgent:
                 raw_output, offset, protected_tail_start, chunk_meta
             )
             if validation["valid"]:
+                logger.info(
+                    "[MagicContext] Historian validation passed on attempt %s",
+                    attempt + 1,
+                )
                 return raw_output
 
             # Validation failed — try repair on next attempt
             last_error = validation.get("error", "validation failed")
+            logger.warning(
+                "[MagicContext] Historian validation failed on attempt %s: %s",
+                attempt + 1,
+                last_error,
+            )
             system_prompt = self._build_repair_prompt(
                 system_prompt, raw_output, validation["error"], chunk_meta
             )
 
         # All retries exhausted — try fallback model if available
+        if not self.config.get("historian_fallback_enabled", False):
+            logger.warning(
+                "[MagicContext] Historian fallback disabled after retries: %s",
+                last_error or "all retries exhausted",
+            )
+            await self.db.update_session_meta(
+                session_id,
+                historian_last_error=last_error[:500]
+                if last_error
+                else "all retries exhausted",
+                historian_failure_count=1,
+            )
+            return None
+
         fallback_output = await self._run_fallback_historian_pass(
             session_id, system_prompt
         )
         if fallback_output:
+            logger.info("[MagicContext] Historian fallback returned output")
             return fallback_output
 
         # Record failure
+        logger.warning(
+            "[MagicContext] Historian exhausted retries: %s",
+            last_error or "all retries exhausted",
+        )
         await self.db.update_session_meta(
             session_id,
             historian_last_error=last_error[:500]

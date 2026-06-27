@@ -1,8 +1,80 @@
 import asyncio
+import json
 import time
 from typing import Any
 
 from astrbot.api import logger
+
+_FAILED_KEYWORDS = (
+    "error",
+    "exception",
+    "traceback",
+    "failed",
+    "failure",
+    "is not defined",
+    "not implemented",
+    "no such file",
+    "no module named",
+    "timeout",
+    "timed out",
+    "permission denied",
+    "cannot find",
+    "command not found",
+)
+
+
+def _is_failed_tool_result(original_text: str) -> bool:
+    """Detect whether a tool result payload signals failure.
+
+    Recognizes:
+    - AstrBot structured error: a tool content part dict carrying
+      ``state.status == "error"`` (the same marker used by
+      ``strip.truncate_errored_tools``).
+    - Common error keywords in the raw text (case-insensitive).
+    """
+    if not original_text:
+        return False
+    stripped = original_text.strip()
+    if not stripped:
+        return False
+
+    # Try parsing JSON payloads (AstrBot tool results are typically JSON).
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        parsed = None
+
+    if parsed is not None:
+        if isinstance(parsed, dict):
+            # Direct {"status": "error", ...} form.
+            if str(parsed.get("status", "")).lower() == "error":
+                return True
+            # Content-part list form: [{"type": "tool", "state": {"status": "error"}}]
+            content = parsed.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        state = part.get("state")
+                        if isinstance(state, dict) and str(
+                            state.get("status", "")
+                        ).lower() == "error":
+                            return True
+            # Nested {"error": "..."} or {"exception": "..."} fields.
+            for key in ("error", "exception", "traceback", "err"):
+                value = parsed.get(key)
+                if isinstance(value, str) and value.strip():
+                    return True
+        elif isinstance(parsed, list):
+            for part in parsed:
+                if isinstance(part, dict):
+                    state = part.get("state")
+                    if isinstance(state, dict) and str(
+                        state.get("status", "")
+                    ).lower() == "error":
+                        return True
+
+    lowered = stripped.lower()
+    return any(keyword in lowered for keyword in _FAILED_KEYWORDS)
 
 
 class IdleCompactionService:
@@ -200,28 +272,50 @@ class IdleCompactionService:
         )
 
     async def _apply_lite_tool_compaction(self, session_id: str) -> tuple[int, int]:
+        """Lite compaction: drop only failed/error tool results and their
+        associated tool_call tags.
+
+        Following magic-context practice, lite mode does NOT mass-drop old
+        tool records by age. It scans tool_result tags for failure markers
+        (``status == "error"``, exception/error JSON fields, common error
+        keywords) and drops only those, plus the matching ``tool_call`` tag
+        so the dangling call is removed together with its result.
+        """
         tags = await self.db.get_active_tags(session_id)
         if not tags:
             return 0, 0
 
-        max_tag = max((int(tag.get("tag_number", 0) or 0) for tag in tags), default=0)
-        protected_cutoff = max_tag - int(self.config.get("protected_tags", 20))
-        tool_age_cutoff = max_tag - int(self.config.get("auto_drop_tool_age", 20))
+        # Index call tags by message_id so we can drop the producer too.
+        call_tags_by_id: dict[str, dict[str, Any]] = {}
+        result_tags: list[dict[str, Any]] = []
+        for tag in tags:
+            tag_type = tag.get("type", "")
+            if tag_type == "tool_call":
+                msg_id = str(tag.get("message_id", "") or "")
+                if msg_id:
+                    call_tags_by_id[msg_id] = tag
+            elif tag_type == "tool_result":
+                result_tags.append(tag)
+
+        if not result_tags:
+            return 0, 0
+
         drop_mode = (
             "full" if self.config.get("drop_tool_structure", False) else "truncated"
         )
-
+        dropped_call_ids: set[str] = set()
         dropped_count = 0
         saved_tokens = 0
-        for tag in tags:
+
+        for tag in result_tags:
+            message_id = str(tag.get("message_id", "") or "")
+            # message_id format for tool_result: "tool:{tool_call_id}"
+            call_id = message_id[5:] if message_id.startswith("tool:") else message_id
+            original_text = str(tag.get("original_text", "") or "")
+            if not _is_failed_tool_result(original_text):
+                continue
+
             tag_num = int(tag.get("tag_number", 0) or 0)
-            tag_type = tag.get("type", "")
-            if tag_type not in ("tool_call", "tool_result"):
-                continue
-            if tag_num > protected_cutoff:
-                continue
-            if tag_num > tool_age_cutoff:
-                continue
             await self.db.update_tag_status(session_id, tag_num, "dropped")
             await self.db.update_tag_drop_mode(session_id, tag_num, drop_mode)
             dropped_count += 1
@@ -229,6 +323,26 @@ class IdleCompactionService:
                 tag.get("byte_size", 0) or tag.get("input_byte_size", 0) or 0
             )
             saved_tokens += max(1, int(byte_size * 0.5))
+
+            if call_id and call_id not in dropped_call_ids:
+                dropped_call_ids.add(call_id)
+                call_tag = call_tags_by_id.get(call_id)
+                if call_tag:
+                    call_tag_num = int(call_tag.get("tag_number", 0) or 0)
+                    if call_tag_num:
+                        await self.db.update_tag_status(
+                            session_id, call_tag_num, "dropped"
+                        )
+                        await self.db.update_tag_drop_mode(
+                            session_id, call_tag_num, drop_mode
+                        )
+                        dropped_count += 1
+                        call_byte = int(
+                            call_tag.get("byte_size", 0)
+                            or call_tag.get("input_byte_size", 0)
+                            or 0
+                        )
+                        saved_tokens += max(1, int(call_byte * 0.5))
 
         return dropped_count, saved_tokens
 

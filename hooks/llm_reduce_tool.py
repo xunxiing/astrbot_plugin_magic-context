@@ -1,8 +1,10 @@
+import json
 from typing import Any
 
 from pydantic import Field
 from pydantic.dataclasses import dataclass
 
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import FunctionTool, ToolExecResult
@@ -62,11 +64,19 @@ def _build_compact_parameters() -> dict[str, Any]:
             "mode": {
                 "type": "string",
                 "description": (
-                    "lite = deterministic old tool cleanup; "
+                    "lite = cleanup failed/error tool results only; "
                     "hard = historian summary compaction."
                 ),
                 "enum": ["lite", "hard"],
-            }
+            },
+            "force": {
+                "type": "boolean",
+                "description": (
+                    "Optional. If true, bypass the protected-tail constraint "
+                    "so even the most recent context can be compacted. "
+                    "Use only when you are certain earlier context is no longer needed."
+                ),
+            },
         },
         "required": ["mode"],
         "additionalProperties": False,
@@ -235,6 +245,140 @@ def _messages_to_context_dicts(messages: list[Any]) -> list[dict[str, Any]]:
     return serialized
 
 
+async def _load_conversation_context_dicts(
+    plugin, session_id: str
+) -> list[dict[str, Any]]:
+    conv_mgr = plugin.context.conversation_manager
+    conversation_id = await conv_mgr.get_curr_conversation_id(session_id)
+    if not conversation_id:
+        logger.debug("[MagicContext] hard compact: no current conversation id")
+        return []
+    conversation = await conv_mgr.get_conversation(session_id, conversation_id)
+    raw_history = getattr(conversation, "history", None) if conversation else None
+    if not raw_history:
+        logger.debug(
+            "[MagicContext] hard compact: conversation %s has no persisted history",
+            conversation_id,
+        )
+        return []
+    try:
+        parsed = json.loads(raw_history)
+    except Exception as exc:
+        logger.warning(
+            "[MagicContext] hard compact: failed to parse conversation %s history: %s",
+            conversation_id,
+            exc,
+        )
+        return []
+    if not isinstance(parsed, list):
+        logger.warning(
+            "[MagicContext] hard compact: conversation %s history is %s, not list",
+            conversation_id,
+            type(parsed).__name__,
+        )
+        return []
+    items = [dict(item) for item in parsed if isinstance(item, dict)]
+    logger.info(
+        "[MagicContext] hard compact: loaded conversation history cid=%s messages=%s",
+        conversation_id,
+        len(items),
+    )
+    return items
+
+
+async def _resolve_hard_context_dicts(
+    plugin,
+    session_id: str,
+    runtime_context_dicts: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], str]:
+    persistent_context_dicts = await _load_conversation_context_dicts(
+        plugin, session_id
+    )
+    runtime_tokens = plugin._estimate_context_tokens(runtime_context_dicts)
+    if not persistent_context_dicts:
+        logger.info(
+            "[MagicContext] hard compact: using runtime context messages=%s tokens=%s",
+            len(runtime_context_dicts),
+            runtime_tokens,
+        )
+        return runtime_context_dicts, "runtime"
+
+    persistent_tokens = plugin._estimate_context_tokens(persistent_context_dicts)
+    logger.info(
+        "[MagicContext] hard compact: source candidates runtime=%s/%s conversation=%s/%s",
+        len(runtime_context_dicts),
+        runtime_tokens,
+        len(persistent_context_dicts),
+        persistent_tokens,
+    )
+    if persistent_tokens > runtime_tokens or len(persistent_context_dicts) > len(
+        runtime_context_dicts
+    ):
+        logger.info("[MagicContext] hard compact: selected source=conversation")
+        return persistent_context_dicts, "conversation"
+    logger.info("[MagicContext] hard compact: selected source=runtime")
+    return runtime_context_dicts, "runtime"
+
+
+def _message_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text", "") or ""))
+            else:
+                parts.append(str(item))
+        return "\n".join(part for part in parts if part)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _resolve_explicit_hard_keep_recent(
+    plugin, context_dicts: list[dict[str, Any]]
+) -> int:
+    configured = int(
+        plugin.config.get(
+            "historian_keep_recent_hard",
+            plugin.config.get("historian_keep_recent", 10),
+        )
+    )
+    user_count = sum(
+        1
+        for item in context_dicts
+        if item.get("role") == "user" and _message_text(item).strip()
+    )
+    if user_count <= 1:
+        return max(1, configured)
+    # Explicit tool calls should be usable for testing and emergency cleanup:
+    # keep the latest user turn, but do not protect the entire short session.
+    return max(1, min(configured, user_count - 1))
+
+
+def _resolve_hard_tool_timeout_ms(plugin, run_context) -> int:
+    tool_timeout = getattr(run_context, "tool_call_timeout", None)
+    configured_ms = int(plugin.config.get("historian_timeout_ms", 30000) or 30000)
+    if not tool_timeout:
+        return configured_ms
+    try:
+        tool_timeout_s = float(tool_timeout)
+    except (TypeError, ValueError):
+        return configured_ms
+    # Leave enough time for cleanup, DB writes, and the tool result to return.
+    budget_ms = max(5000, int((tool_timeout_s - 8) * 1000))
+    return budget_ms
+
+
+def _restore_config_value(config: dict, key: str, old_value: Any) -> None:
+    if old_value is None:
+        config.pop(key, None)
+    else:
+        config[key] = old_value
+
+
 async def apply_ctx_reduce(
     plugin,
     event: AstrMessageEvent,
@@ -278,14 +422,14 @@ async def apply_ctx_compact(
     run_context: ContextWrapper[AstrAgentContext],
     *,
     mode: str,
+    force: bool = False,
 ) -> str:
     session_id = event.unified_msg_origin
     mode = str(mode or "").strip().lower()
     if mode not in {"lite", "hard"}:
         return "Error: `mode` must be `lite` or `hard`."
 
-    messages = list(run_context.messages)
-    context_dicts = _messages_to_context_dicts(messages)
+    context_dicts = _messages_to_context_dicts(list(run_context.messages))
     input_tokens = plugin._estimate_context_tokens(context_dicts)
     context_limit = plugin._resolve_request_context_limit(event)
     ratio = input_tokens / max(context_limit, 1)
@@ -320,26 +464,95 @@ async def apply_ctx_compact(
             f"and saved about {saved_tokens} input tokens."
         )
 
-    if len(context_dicts) < int(plugin.config.get("historian_min_messages", 20)):
+    context_dicts, context_source = await _resolve_hard_context_dicts(
+        plugin, session_id, context_dicts
+    )
+    input_tokens = plugin._estimate_context_tokens(context_dicts)
+    ratio = input_tokens / max(context_limit, 1)
+    bind_historian_llm = getattr(plugin, "_bind_historian_llm", None)
+    if callable(bind_historian_llm):
+        bind_historian_llm(session_id)
+    elif getattr(plugin.historian, "_llm_fn", None) is None:
         return (
-            "Hard compaction needs more history before it can build a useful summary."
+            "Hard compaction cannot run because the historian LLM backend is not bound."
         )
 
     old_keep_recent = plugin.historian.config.get("historian_keep_recent")
-    keep_recent = int(
-        plugin.config.get(
-            "historian_keep_recent_hard",
-            plugin.config.get("historian_keep_recent", 10),
-        )
+    old_timeout_ms = plugin.historian.config.get("historian_timeout_ms")
+    old_max_retries = plugin.historian.config.get("max_historian_retries")
+    old_fallback_enabled = plugin.historian.config.get("historian_fallback_enabled")
+    keep_recent = (
+        0 if force else _resolve_explicit_hard_keep_recent(plugin, context_dicts)
+    )
+    tool_timeout_ms = _resolve_hard_tool_timeout_ms(plugin, run_context)
+    user_count = sum(
+        1
+        for item in context_dicts
+        if item.get("role") == "user" and _message_text(item).strip()
     )
     try:
         plugin.historian.config["historian_keep_recent"] = keep_recent
+        plugin.historian.config["historian_timeout_ms"] = tool_timeout_ms
+        plugin.historian.config["max_historian_retries"] = 0
+        plugin.historian.config["historian_fallback_enabled"] = False
+        protected_tail_start = plugin.historian._get_protected_tail_start(context_dicts)
+        prior_compartments = await plugin.db.get_compartments(session_id)
+        offset = (
+            int(prior_compartments[-1].get("end_message", -1) or -1) + 1
+            if prior_compartments
+            else 0
+        )
+        logger.info(
+            "[MagicContext] hard compact: session=%s source=%s messages=%s users=%s "
+            "tokens=%s/%s keep_recent=%s historian_timeout_ms=%s prior_compartments=%s offset=%s protected_tail_start=%s",
+            session_id,
+            context_source,
+            len(context_dicts),
+            user_count,
+            input_tokens,
+            context_limit,
+            keep_recent,
+            tool_timeout_ms,
+            len(prior_compartments),
+            offset,
+            protected_tail_start,
+        )
         result = await plugin.historian.run_compartment_agent(session_id, context_dicts)
     finally:
-        plugin.historian.config["historian_keep_recent"] = old_keep_recent
+        _restore_config_value(
+            plugin.historian.config, "historian_keep_recent", old_keep_recent
+        )
+        _restore_config_value(
+            plugin.historian.config, "historian_timeout_ms", old_timeout_ms
+        )
+        _restore_config_value(
+            plugin.historian.config, "max_historian_retries", old_max_retries
+        )
+        _restore_config_value(
+            plugin.historian.config,
+            "historian_fallback_enabled",
+            old_fallback_enabled,
+        )
 
     if not result or not result.get("compartments"):
-        return "Hard compaction did not find any new older context to summarize."
+        meta = await plugin.db.get_or_create_session_meta(session_id)
+        last_error = str(meta.get("historian_last_error", "") or "").strip()
+        logger.warning(
+            "[MagicContext] hard compact failed: source=%s messages=%s users=%s "
+            "offset=%s protected_tail_start=%s last_error=%s",
+            context_source,
+            len(context_dicts),
+            user_count,
+            offset,
+            protected_tail_start,
+            last_error or "(none)",
+        )
+        detail = f" Source: {context_source}."
+        if last_error:
+            detail += f" Historian error: {last_error}"
+        return (
+            "Hard compaction did not find any new older context to summarize." + detail
+        )
 
     last_end = max(comp["end_message"] for comp in result["compartments"])
     await plugin.db.update_session_meta(
@@ -362,7 +575,7 @@ async def apply_ctx_compact(
     )
     return (
         f"Hard compaction stored {len(result['compartments'])} summary compartment(s). "
-        "They will be injected on the next model step."
+        f"Source: {context_source}. They will be injected on the next model step."
     )
 
 
@@ -398,8 +611,9 @@ class CtxCompactTool(FunctionTool[AstrAgentContext]):
     name: str = "ctx_compact"
     description: str = (
         "Compact the current session. "
-        "`lite` performs deterministic old tool cleanup; "
-        "`hard` stores historian summaries for older context."
+        "`lite` cleans up failed/error tool results only; "
+        "`hard` stores historian summaries for older context. "
+        "Set force=true to bypass the protected-tail constraint."
     )
     parameters: dict = Field(default_factory=_build_compact_parameters)
     plugin: Any = None
@@ -411,9 +625,12 @@ class CtxCompactTool(FunctionTool[AstrAgentContext]):
     ) -> ToolExecResult:
         if self.plugin is None:
             return "Error: ctx_compact tool is not initialized."
+        force_value = kwargs.get("force")
+        force = bool(force_value) if force_value is not None else False
         return await apply_ctx_compact(
             self.plugin,
             context.context.event,
             context,
             mode=str(kwargs.get("mode", "") or ""),
+            force=force,
         )

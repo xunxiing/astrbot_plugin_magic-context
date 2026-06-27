@@ -21,6 +21,7 @@ from .hooks.request_guidance import (
     build_reduce_guidance,
     should_offer_request_compaction,
 )
+from .hooks.state_image import build_state_snapshot, render_state_image
 from .hooks.strip import strip_cleared_reasoning, strip_inline_thinking
 from .hooks.tag import Tagger
 from .hooks.tool_appeal import (
@@ -106,15 +107,16 @@ DEFAULT_CONFIG = {
     "expected_context_tokens": 0,
     "lite_compaction_ratio_threshold": 0.4,
     "historian_keep_recent_lite": 12,
-    "historian_keep_recent_hard": 6,
+    "historian_keep_recent_hard": 3,
     "auto_drop_tool_age": 20,
     "protected_tags": 20,
     "drop_tool_structure": False,
     "historian_chunk_tokens": 4000,
     "historian_timeout_ms": 30000,
     "historian_min_messages": 20,
-    "historian_keep_recent": 10,
+    "historian_keep_recent": 3,
     "historian_two_pass": False,
+    "historian_fallback_enabled": False,
     "max_historian_retries": 2,
     "caveman_enabled": True,
     "caveman_min_chars": 200,
@@ -151,7 +153,7 @@ class MagicContextPlugin(Star):
 
     async def __start__(self):
         await self.db.init()
-        self.historian._llm_fn = self._historian_llm
+        self._bind_historian_llm()
         await self.idle_compaction.start()
         self._stage_new_tools_after_reload()
         logger.info("[MagicContext] Plugin started, all modules initialized")
@@ -188,18 +190,41 @@ class MagicContextPlugin(Star):
             "Magic Context dashboard config save",
         )
 
-    async def _historian_llm(self, prompt_text: str) -> str:
-        """LLM backend for Historian Agent. Uses AstrBot's provider."""
+    def _bind_historian_llm(self, session_id: str | None = None) -> None:
+        async def call_current_provider(prompt_text: str) -> str:
+            return await self._historian_llm(prompt_text, session_id=session_id)
+
+        self.historian._llm_fn = call_current_provider
+
+    async def _historian_llm(
+        self, prompt_text: str, *, session_id: str | None = None
+    ) -> str:
+        """LLM backend for Historian Agent. Uses the current chat provider."""
         try:
-            provider = self.context.get_using_provider()
+            provider = self.context.get_using_provider(session_id)
+            if provider is None:
+                raise RuntimeError("No current chat provider is available.")
+            provider_id = ""
+            try:
+                provider_id = str(provider.meta().id or "")
+            except Exception:
+                provider_id = str(
+                    getattr(provider, "provider_config", {}).get("id", "")
+                )
+            logger.info(
+                "[MagicContext] Historian LLM using provider=%s session=%s",
+                provider_id or "(unknown)",
+                session_id or "(default)",
+            )
             system_prompt = (
-                "You are a conversation historian. Output ONLY the requested XML format, "
-                "no markdown fences, no extra text."
+                "When you receive a context summarization request, you must execute it "
+                "strictly following the embedded instructions and output ONLY the requested "
+                "XML format, no markdown fences, no extra text."
             )
             raw = await provider.text_chat(
                 prompt=prompt_text,
                 system_prompt=system_prompt,
-                session_id=None,
+                session_id=session_id,
             )
             if isinstance(raw, LLMResponse):
                 return getattr(raw, "completion_text", "") or ""
@@ -519,6 +544,23 @@ class MagicContextPlugin(Star):
             "Call it with `tool_uses: [{recipient_name, parameters}]` from tool use, "
             "not via the string placeholder."
         )
+
+    @filter.command("state")
+    async def state_command(self, event: AstrMessageEvent):
+        """Render current session context state as an image."""
+        try:
+            snapshot = await build_state_snapshot(self, event)
+            image_path = render_state_image(
+                snapshot,
+                font_paths=[
+                    self.data_dir / "font.ttf",
+                    Path(__file__).resolve().parent / "data" / "font.ttf",
+                ],
+            )
+            yield event.image_result(str(image_path))
+        except Exception as exc:
+            logger.exception("[MagicContext] Failed to render state image: %s", exc)
+            yield event.plain_result(f"state 渲染失败: {exc}")
 
     async def page_dashboard_overview(self):
         now = datetime.now().astimezone()

@@ -806,3 +806,21 @@ class MagicContextDB:
         items = [dict(row) for row in rows]
         items.reverse()
         return items
+
+    async def get_recent_context_samples(
+        self, session_id: str, *, limit: int = 48
+    ) -> list[dict]:
+        await self._ensure_initialized()
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """SELECT * FROM context_samples
+                   WHERE session_id = ?
+                   ORDER BY created_at DESC
+                   LIMIT ?""",
+                (session_id, int(limit)),
+            )
+            rows = await cursor.fetchall()
+        items = [dict(row) for row in rows]
+        items.reverse()
+        return items

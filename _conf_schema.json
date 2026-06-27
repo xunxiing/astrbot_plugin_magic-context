@@ -10,13 +10,19 @@
     "expected_context_tokens": {"type": "int", "default": 0},
     "lite_compaction_ratio_threshold": {"type": "float", "default": 0.4},
     "historian_keep_recent_lite": {"type": "int", "default": 12},
-    "historian_keep_recent_hard": {"type": "int", "default": 6},
-    "caveman_level": {"type": "string", "default": "full", "options": ["none", "lite", "full", "ultra"]},
+    "historian_keep_recent_hard": {"type": "int", "default": 3},
+    "caveman_level": {
+        "type": "string",
+        "default": "full",
+        "options": ["none", "lite", "full", "ultra"]
+    },
     "auto_drop_tool_age": {"type": "int", "default": 20},
     "historian_chunk_tokens": {"type": "int", "default": 4000},
     "historian_timeout_ms": {"type": "int", "default": 30000},
+    "max_historian_retries": {"type": "int", "default": 2},
+    "historian_fallback_enabled": {"type": "bool", "default": false},
     "historian_min_messages": {"type": "int", "default": 20},
-    "historian_keep_recent": {"type": "int", "default": 10},
+    "historian_keep_recent": {"type": "int", "default": 3},
     "injection_budget_tokens": {"type": "int", "default": 2000},
     "strip_thinking": {"type": "bool", "default": true},
     "strip_reasoning": {"type": "bool", "default": true}
